@@ -1,0 +1,542 @@
+---
+title: "TCGA_LUAD_2026"
+output: html_document
+date: "2026-06-07"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(GSVA)
+library(tidyverse)
+library(tidyr)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(survminer)
+library(survival)
+library(ggplot2)
+library(ggpubr)
+
+```
+
+```{r}
+query <- GDCquery(
+    project = "TCGA-LUAD",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification", 
+    workflow.type = "STAR - Counts"
+)
+GDCdownload(query = query,
+            method = "api", 
+            files.per.chunk = 10
+)
+data <- GDCprepare(query = query,
+                   save = TRUE,
+                   save.filename = "TCGA_LUAD_count.rda")
+```
+
+```{r}
+# load the data from saved file. This file has been uploaded to Google Drive
+load("TCGA_LUAD_count.rda")
+```
+
+
+
+```{r}
+# Check for duplicate patient IDs
+se_ids <- substr(colnames(data), 1, 12)
+table(table(se_ids))  # shows how many patients have >1 sample
+
+# Which patients are duplicated?
+se_ids[duplicated(se_ids)]
+```
+
+```{r}
+# read the gene signature
+CAF_dge <- read_csv("CAF_KOvWT_DGE.csv") %>%
+    rename(gene = ...1)
+sig_genes_ko <- CAF_dge %>%
+  filter(padj < 0.05) %>%
+  filter(log2FoldChange >= 1) %>%
+  pull(gene)
+sig_genes_ko <- sig_genes_ko[sig_genes_ko != "Klf4"]
+sig_genes_wt <- CAF_dge %>%
+  filter(padj < 0.05) %>%
+  filter(log2FoldChange <= -1) %>%
+  pull(gene)
+length(sig_genes_ko)
+length(sig_genes_wt)
+```
+
+```{r}
+# Convert to human gene symbol
+orthlog = read_csv('mart_export_mu_hu_homo_clean.csv')
+
+
+# Convert using your saved ortholog table
+convert_to_human <- function(mouse_genes) {
+    orthlog %>%
+        filter(`Gene name` %in% mouse_genes) %>%
+        pull(`Human gene name`) %>%
+        unique() %>%
+        .[. != ""]  # remove empty strings
+}
+
+sig_genes_ko_human <- convert_to_human(sig_genes_ko)
+sig_genes_wt_human <- convert_to_human(sig_genes_wt)
+
+length(sig_genes_ko_human)
+length(sig_genes_wt_human)
+```
+
+```{r}
+# Normalize (log2 TPM or normalized counts)
+tpm_mat <- assay(data, "tpm_unstrand")
+log_tpm <- log2(tpm_mat + 1)
+
+```
+
+```{r}
+rownames(log_tpm) <- gsub("\\..*", "", rownames(log_tpm))
+head(rownames(log_tpm))
+
+
+# Map Ensembl IDs to gene symbols
+gene_map <- mapIds(org.Hs.eg.db,
+                   keys = rownames(log_tpm),
+                   column = "SYMBOL",
+                   keytype = "ENSEMBL",
+                   multiVals = "first")
+
+# Replace rownames with symbols (keep Ensembl ID where no symbol found)
+new_rownames <- ifelse(is.na(gene_map), rownames(log_tpm), gene_map)
+
+# Check for duplicates before assigning
+sum(duplicated(new_rownames))
+
+# Keep only first occurrence of duplicated symbols
+log_tpm <- log_tpm[!duplicated(new_rownames), ]
+rownames(log_tpm) <- new_rownames[!duplicated(new_rownames)]
+```
+
+
+```{r}
+gene_set_sig_ko_human <- list(CAF_KO = sig_genes_ko_human)
+gsva_scores_ko <- gsva(ssgseaParam(log_tpm, gene_set_sig_ko_human))
+gene_set_sig_wt_human <- list(CAF_WT = sig_genes_wt_human)
+gsva_scores_wt <- gsva(ssgseaParam(log_tpm, gene_set_sig_wt_human))
+```
+
+```{r}
+# Convert to data frames and save
+gsva_df <- data.frame(
+    sample = colnames(gsva_scores_ko),
+    CAF_KO = as.numeric(gsva_scores_ko["CAF_KO", ]),
+    CAF_WT = as.numeric(gsva_scores_wt["CAF_WT", ])
+)
+
+write_csv(gsva_df, "TCGA_LUAD_gsva_scores.csv")
+```
+
+```{r}
+gsva_df <- read_csv("TCGA_LUAD_gsva_scores.csv")
+
+scores_ko <- setNames(gsva_df$CAF_KO, gsva_df$sample)
+scores_wt <- setNames(gsva_df$CAF_WT, gsva_df$sample)
+```
+
+
+```{r}
+# Truncate to 12-char patient IDs first
+names(scores_ko) <- substr(names(scores_ko), 1, 12)
+names(scores_wt) <- substr(names(scores_wt), 1, 12)
+# Take average for patients with multiple samples
+scores_ko <- tapply(scores_ko, names(scores_ko), mean)
+scores_wt <- tapply(scores_wt, names(scores_wt), mean)
+# checking
+length(scores_ko)
+length(scores_wt)  # should be equal
+# Filter for top 30%
+threshold_ko <- quantile(scores_ko, 0.70, na.rm = TRUE)
+threshold_wt <- quantile(scores_wt, 0.70, na.rm = TRUE)
+
+top30_ko <- names(scores_ko[scores_ko >= threshold_ko])
+top30_wt <- names(scores_wt[scores_wt >= threshold_wt])
+
+length(top30_ko)
+length(top30_wt)
+top30_ko_id <- names(scores_ko[scores_ko >= threshold_ko])
+top30_wt_id <- names(scores_wt[scores_wt >= threshold_wt])
+```
+
+```{r}
+# load the clinical info
+clinical <- as.data.frame(colData(data))
+clinical$patient_id <- substr(rownames(clinical), 1, 12)
+```
+
+```{r}
+# check for overlap
+overlap_ids <- intersect(top30_ko_id, top30_wt_id)
+length(overlap_ids)
+```
+
+
+```{r}
+# Deduplicate clinical by patient_id (keep first occurrence)
+clinical_unique <- clinical %>%
+    distinct(patient_id, .keep_all = TRUE)
+
+nrow(clinical_unique)  # check
+
+# Now apply group labels
+clinical_unique <- clinical_unique %>%
+    mutate(CAF_group = case_when(
+        patient_id %in% overlap_ids ~ NA_character_,
+        patient_id %in% top30_ko_id ~ "CAF_KO_high",
+        patient_id %in% top30_wt_id ~ "CAF_WT_high",
+        TRUE ~ NA_character_
+    ))
+
+surv_data <- clinical_unique %>%
+    filter(!is.na(CAF_group))
+
+table(surv_data$CAF_group)
+```
+
+```{r}
+# Prepare all patients
+all_patients <- clinical_unique %>%
+    mutate(CAF_group = "All_patients")
+
+# Combine with surv_data_months
+surv_data_combined <- bind_rows(surv_data, all_patients)
+
+table(surv_data_combined$CAF_group)
+```
+
+
+
+
+
+```{r}
+# Survival plot
+TCGAanalyze_survival(
+    data = surv_data_combined,
+    clusterCol = "CAF_group",
+    main = "Overall Survival in TCGA-LUAD\nStratified by Klf4 KO and WT CAF Signature",
+    height = 4,
+    width = 6.5,
+    legend.title.size = 7,
+    xlim = 5000,
+    xlab = "Time (Days)",
+    color = c("grey50", "#2166AC", "#D6604D"),
+    filename = "survival_CAF_KO_vs_WT_days_allp.png",
+    dpi = 300,
+    risk.table = FALSE
+)
+```
+
+```{r}
+# Survival plot with just the two groups
+TCGAanalyze_survival(
+    data = surv_data,
+    clusterCol = "CAF_group",
+    main = "Overall Survival in TCGA-LUAD\nStratified by Klf4 KO and WT CAF Signature",
+    height = 4,
+    width = 6.5,
+    legend.title.size = 7,
+    xlim = 5000,
+    xlab = "Time (Days)",
+    color = c("#2166AC", "#D6604D"),
+    filename = "survival_CAF_KO_vs_WT_days.png",
+    dpi = 300,
+    risk.table = FALSE
+)
+```
+
+# The following are for checking immune cell infiltration
+
+```{r}
+# read the table from immune landscape paper and filter for LUAD samples and with immune subtype data
+immune_landscape <- read_csv("Immune_Landscape_Thorsson_tb.csv")
+luad_immune <- immune_landscape %>%
+    filter(`TCGA Study` == "LUAD") %>%
+    filter(!is.na(`Immune Subtype`))
+
+# Check result
+nrow(luad_immune)
+table(luad_immune$`Immune Subtype`)
+```
+
+```{r}
+# Categorize the samples based CAF signature
+
+luad_immune <- luad_immune %>%
+    mutate(CAF_group = case_when(
+        `TCGA Participant Barcode` %in% overlap_ids ~ NA_character_,
+        `TCGA Participant Barcode` %in% top30_ko_id ~ "CAF_KO_high",
+        `TCGA Participant Barcode` %in% top30_wt_id ~ "CAF_WT_high",
+        TRUE ~ NA_character_
+    ))
+```
+
+```{r}
+table(luad_immune$CAF_group, useNA = "always")
+```
+```{r}
+write_csv(luad_immune, "TCGA_LUAD_immune_landscape.csv")
+```
+
+
+```{r}
+# Filter to CAF groups only and remove NA
+plot_data <- luad_immune %>%
+    filter(!is.na(CAF_group))
+
+# Calculate proportions
+plot_data_summary <- plot_data %>%
+    group_by(CAF_group, `Immune Subtype`) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(CAF_group) %>%
+    mutate(proportion = n / sum(n))
+
+# Plot
+immune_colors <- c(
+    "C1" = "#cb181c",
+    "C2" = "#fbff32",
+    "C3" = "#87ff25",
+    "C4" = "#8cfefe",
+    "C5" = "#2502f6",
+    "C6" = "#ce01fa"
+)
+ggplot(plot_data_summary, aes(x = CAF_group, y = proportion, fill = `Immune Subtype`)) +
+    geom_bar(stat = "identity") +
+    scale_fill_manual(values = immune_colors) +
+    scale_y_continuous(labels = scales::percent) +
+    labs(
+        x = "CAF Group",
+        y = "Proportion",
+        fill = "Immune Subtype",
+        title = "Immune Subtype Distribution\nCAF KO vs WT High"
+    ) +
+    theme_classic() +
+    theme(
+        axis.text.x = element_text(size = 11),
+        legend.position = "right"
+    )
+
+ggsave("immune_subtype_CAF_groups.png", dpi = 300, height = 5, width = 5)
+```
+```{r}
+# Select relevant columns and pivot to long format
+immune_cell_data <- plot_data %>%
+    dplyr::select(CAF_group, 
+                  'Lymphocyte Infiltration Signature Score',
+                  `T Cells CD4 Memory Activated`,
+                  `T Cells CD4 Memory Resting`,
+                  `T Cells CD8`,
+                  `T Cells Follicular Helper`,
+                  `T Cells gamma delta`,
+                  `T Cells Regulatory Tregs`,
+                  `Lymphocytes`) %>%
+    pivot_longer(
+        cols = -CAF_group,
+        names_to = "Cell_Type",
+        values_to = "Fraction"
+    )
+
+# Plot
+ggplot(immune_cell_data, aes(x = CAF_group, y = Fraction, fill = CAF_group)) +
+    geom_boxplot(outlier.size = 0.5, alpha = 0.7) +
+    facet_wrap(~ Cell_Type, scales = "free_y", ncol = 4) +
+    scale_fill_manual(values = c("CAF_KO_high" = "#4393C3", "CAF_WT_high" = "#F4A582")) +
+    labs(
+        x = NULL,
+        y = "Cell Fraction",
+        fill = "CAF Group",
+        title = "T Cell Composition\nCAF KO vs WT High"
+    ) +
+    theme_classic() +
+    theme(
+        axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        strip.text = element_text(size = 8),
+        legend.position = "bottom"
+    )
+
+ggsave("tcell_composition_CAF_groups.png", dpi = 300, height = 6, width = 10)
+```
+
+The following are for comparing Klf4 high and low group survivial
+
+```{r}
+# Check KLF4 is in the matrix
+"KLF4" %in% rownames(log_tpm)
+
+# Extract KLF4 expression across all primary tumor samples
+klf4_expr <- log_tpm["KLF4", ]
+summary(klf4_expr)
+```
+
+```{r}
+threshold_high <- quantile(klf4_expr, 0.70, na.rm = TRUE)
+threshold_low  <- quantile(klf4_expr, 0.30, na.rm = TRUE)
+
+klf4_high <- names(klf4_expr[klf4_expr >= threshold_high])
+klf4_low  <- names(klf4_expr[klf4_expr <= threshold_low])
+
+length(klf4_high)
+length(klf4_low)
+```
+
+```{r}
+klf4_high_id <- unique(substr(klf4_high, 1, 12))
+klf4_low_id  <- unique(substr(klf4_low, 1, 12))
+
+# Check overlap
+length(intersect(klf4_high_id, klf4_low_id))
+```
+
+```{r}
+# duplicated patients are individuals with Klf4 high and low tumors
+# Get overlapping IDs
+overlap_klf4 <- intersect(klf4_high_id, klf4_low_id)
+
+# Remove from both groups
+klf4_high_id <- klf4_high_id[!klf4_high_id %in% overlap_klf4]
+klf4_low_id  <- klf4_low_id[!klf4_low_id %in% overlap_klf4]
+
+length(klf4_high_id)
+length(klf4_low_id)
+
+# Verify no overlap remains
+length(intersect(klf4_high_id, klf4_low_id))  # should be 0
+```
+
+```{r}
+klf4_surv <- clinical_unique %>%
+    mutate(KLF4_group = case_when(
+        patient_id %in% klf4_high_id ~ "KLF4_high",
+        patient_id %in% klf4_low_id  ~ "KLF4_low",
+        TRUE ~ NA_character_
+    )) %>%
+    filter(!is.na(KLF4_group))
+
+table(klf4_surv$KLF4_group)
+```
+
+```{r}
+TCGAanalyze_survival(
+    data = klf4_surv,
+    clusterCol = "KLF4_group",
+    main = "Overall Survival in TCGA-LUAD\nStratified by KLF4 Expression",
+    height = 4,
+    width = 6.5,
+    xlim = 5000,
+    xlab = "Time (Days)",
+    color = c("#4393C3", "#F4A582"),
+    filename = "survival_KLF4_high_vs_low_days.png",
+    dpi = 300,
+    risk.table = FALSE
+)
+```
+```{r}
+ggplot(klf4_surv, aes(x = KLF4_group, y = age_at_index, fill = KLF4_group)) +
+    geom_boxplot(outlier.size = 0.5, alpha = 0.7) +
+    scale_fill_manual(values = c("KLF4_high" = "#4393C3", "KLF4_low" = "#F4A582")) +
+    labs(
+        x = "KLF4 Group",
+        y = "Age at Diagnosis",
+        title = "Age Distribution by KLF4 Expression Group"
+    ) +
+    theme_classic() +
+    theme(legend.position = "none") +
+    stat_compare_means(method = "wilcox.test", label.x = 1.4)
+ggsave("Klf4_age_confounders.png", dpi = 300, height = 5, width = 10)
+```
+
+
+
+```{r}
+
+# Age
+p1 <- ggplot(klf4_surv, aes(x = KLF4_group, y = age_at_index, fill = KLF4_group)) +
+    geom_boxplot(outlier.size = 0.5, alpha = 0.7) +
+    scale_fill_manual(values = c("KLF4_high" = "#4393C3", "KLF4_low" = "#F4A582")) +
+    labs(x = NULL, y = "Age at Diagnosis") +
+    theme_classic() +
+    theme(legend.position = "none") +
+    stat_compare_means(method = "wilcox.test", label.x = 1.3)
+
+# Gender
+p2 <- ggplot(klf4_surv, aes(x = KLF4_group, fill = gender)) +
+    geom_bar(position = "fill") +
+    scale_y_continuous(labels = scales::percent) +
+    labs(x = NULL, y = "Proportion", fill = "Gender") +
+    theme_classic() +
+    theme(legend.position = "bottom")
+
+# Tumor stage
+p3 <- ggplot(klf4_surv, aes(x = KLF4_group, fill = ajcc_pathologic_stage)) +
+    geom_bar(position = "fill") +
+    scale_y_continuous(labels = scales::percent) +
+    labs(x = NULL, y = "Proportion", fill = "Stage") +
+    theme_classic() +
+    theme(legend.position = "bottom")
+
+# Combine
+ggarrange(p1, p2, p3, ncol = 3, labels = c("A", "B", "C"))
+
+ggsave("KLF4_confounders.png", dpi = 300, height = 5, width = 10)
+```
+```{r}
+ggplot(surv_data, aes(x = CAF_group, y = age_at_index, fill = CAF_group)) +
+    geom_boxplot(outlier.size = 0.5, alpha = 0.7) +
+    scale_fill_manual(values = c("CAF_KO_high" = "#4393C3", "CAF_WT_high" = "#F4A582")) +
+    labs(
+        x = "CAF Group",
+        y = "Age at Diagnosis",
+        title = "Age Distribution by CAF signature Group"
+    ) +
+    theme_classic() +
+    theme(legend.position = "none") +
+    stat_compare_means(method = "wilcox.test", label.x = 1.4)
+ggsave("CAF_agen_confounders.png", dpi = 300, height = 5, width = 10)
+
+```
+```{r}
+surv_data %>%
+    group_by(CAF_group) %>%
+    summarise(
+        n = n(),
+        mean_age = mean(age_at_index, na.rm = TRUE),
+        sem_age = sd(age_at_index, na.rm = TRUE) / sqrt(sum(!is.na(age_at_index))),
+        .groups = "drop"
+    ) %>%
+    mutate(label = paste0(round(mean_age, 1), " ± ", round(sem_age, 1)))
+```
+```{r}
+# Sex composition
+surv_data %>%
+    group_by(CAF_group, gender) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(CAF_group) %>%
+    mutate(percentage = round(n / sum(n) * 100, 1))
+
+# Stage composition
+surv_data %>%
+    group_by(CAF_group, ajcc_pathologic_stage) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    group_by(cCAF_group) %>%
+    mutate(percentage = round(n / sum(n) * 100, 1))
+```
+
+
+
+
+
